@@ -7,10 +7,10 @@
     factors = build_factors(cycle, mapping)              # 週期溢價(跨日平均+大小期加權) + 未平倉市值
     render_page(factors, cycle)                          # 產出 site/index.html ← 本程式的產出物
 
-溢價公式與期貨反向單生產系統同構：每日 53 個 5 分鐘格點的
+溢價公式：每日 53 個 5 分鐘格點的
 期貨價/現貨價-1 → 日均 → 一天一檔快取(data/daily) → 窗內跨日平均 →
 大小期以「特定法人口數×乘數×收盤價」加權（權重全零退回乘數比）。
-與生產版的已知差異：用成交價（公開 tick 無買賣報價）、無前一日種子。
+已知限制：用成交價（公開 tick 無買賣報價）；開盤後第一筆成交前的格點不計。
 """
 import datetime
 import os
@@ -28,7 +28,7 @@ DAILY_DIR = os.path.join(REPO, "data", "daily")
 MAPPING_PATH = os.path.join(REPO, "data", "mapping.csv")
 SITE_DIR = os.path.join(REPO, "site")
 
-GRID_START, GRID_END, GRID_STEP_MIN = "09:05:00", "13:25:00", 5   # 53 格，同生產版
+GRID_START, GRID_END, GRID_STEP_MIN = "09:05:00", "13:25:00", 5   # 53 格
 MIN_GRIDS_PER_DAY = 10          # 有效格太少的契約日不納入（冷門到沒參考價值）
 TOP_RANK = 30                   # 交集門檻：溢價前30 ∩ 未平倉市值前30
 SMALL_PREFIX = "小型"           # 大額表商品名的小型契約前綴（乘數 100，其餘 2000）
@@ -54,7 +54,7 @@ DIVE_CALIB = {1: (18, 0, -3.1, -4.7), 2: (41, 24, -9.4, -10.8),
 # 第一波 = 12:30→12:35、12:55 = 12:30→12:55、最深 = 12:30~13:00 最低點；殘差 σ≈14.5 bps
 DIVE_FORMULA = {"第一波": (40.2, -10.6), "12:55": (56.1, -16.2), "最深": (45.7, -16.4)}
 PATH_PROFILE_PATH = "path_profile.csv"   # 67 日分位平均走勢 12:27~13:05（相對 12:30，bps）
-CHART_MARKS = {"12:30:00": "進場", "12:35:00": "第一波", "12:55:00": "出場", "13:00:00": "底部"}
+CHART_MARKS = ("12:30:00", "12:35:00", "12:55:00", "13:00:00")   # 走勢圖的垂直時間線
 
 
 def build_grid_marks():
@@ -190,7 +190,7 @@ def build_factors(cycle, mapping, stock_names):
         large[["契約代碼", "buy_top10_specific_open_interest",
                "sell_top10_specific_open_interest"]], on="契約代碼", how="left")
 
-    # 方向性口數：折價取前十大買方特定法人、溢價取賣方（與生產 C1/C3 同規則）
+    # 方向性口數：折價取前十大買方特定法人、溢價取賣方
     qty = np.where(per_contract["週期溢價"] < 0,
                    per_contract["buy_top10_specific_open_interest"],
                    per_contract["sell_top10_specific_open_interest"]).astype(float)
@@ -203,7 +203,7 @@ def build_factors(cycle, mapping, stock_names):
     for sid, g in per_contract.groupby("sid"):
         weights = np.abs(g["市值元"].to_numpy())
         if weights.sum() <= 0:
-            weights = g["契約乘數"].to_numpy(dtype=float)      # 退回乘數比（同生產）
+            weights = g["契約乘數"].to_numpy(dtype=float)      # 退回乘數比
         buy_zhang = float((g["buy_top10_specific_open_interest"].fillna(0.0)
                            * g["契約乘數"].astype(float)).sum()) / 1000.0
         sell_zhang = float((g["sell_top10_specific_open_interest"].fillna(0.0)
@@ -342,12 +342,12 @@ def render_path_chart(quartile):
                      f'stroke="{"#bbb" if v == 0 else "#eee"}"/>'
                      f'<text x="{left - 6}" y="{y_of(v) + 4:.1f}" font-size="10" text-anchor="end" '
                      f'fill="#888">{v:+d}</text>')
-    for minute, label in CHART_MARKS.items():
+    for minute in CHART_MARKS:
         x = x_of(minutes.index(minute))
         parts.append(f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{height - bottom}" '
                      f'stroke="#e08080" stroke-dasharray="3,3"/>'
                      f'<text x="{x:.1f}" y="{height - bottom + 14}" font-size="11" text-anchor="middle" '
-                     f'fill="#555">{minute[:5]} {label}</text>')
+                     f'fill="#555">{minute[:5]}</text>')
     for col in series:
         points = " ".join(f"{x_of(i):.1f},{y_of(v):.1f}" for i, v in enumerate(prof[col]))
         is_current = col == f"Q{quartile}"
@@ -401,7 +401,7 @@ def render_page(factors, cycle, data_day, pressure):
                                   for _, r in shorts.iterrows()) or EMPTY_COVER_ROW)
     long_cover_rows = ("\n".join(cover_row_html(r, "多方cover", "買方OI張")
                                  for _, r in longs.iterrows()) or EMPTY_COVER_ROW)
-    long_note = ("（本月折價股逾 %d 檔＝全市場逆價差，多方停用）" % FAT_DISCOUNT_POOL
+    long_note = ("（本月停用）"
                  if is_fat_discount_month(factors) else "")
 
     html = f"""<!DOCTYPE html>
@@ -437,40 +437,28 @@ h3{{font-size:1em;margin:4px 0 6px}}
 <div class="s">{dive_sub}</div></div>
 </div>
 {path_svg}
-<div class="s" style="color:#888;font-size:.8em;margin:4px 0 16px">67 個結算日（2021-02~2026-08）加權指數平均走勢，
-相對 12:30 開盤（bps）；粗線＝本月賣壓分位 Q{pressure['分位']}，虛線＝全體平均。
-最深點通常落在 12:50~12:58，13:00 後回彈、收盤前回吐約八成。</div>
 <div class="meta">資料日 {data_day} ｜ 週期 {cycle['上次結算日'] + datetime.timedelta(days=1)} ~ 本次結算日
  <b>{cycle['本次結算日']}</b> ｜ 近月 {cycle['近月年月']} ｜ 更新 {updated:%Y-%m-%d %H:%M} (台北)</div>
 
-<h2>cover 名單（結算日 12:27~12:30 進場、12:56~12:59 出場，13:00 前一定出清）</h2>
+<h2>cover 名單</h2>
 <div class="cover-wrap">
-<div><h3>空方放空：溢價 ≥{SHORT_PREM_MIN*100:.1f}% × 賣方cover ≥{SHORT_COVER_MIN} × 前{SHORT_TOP_K}檔</h3>
+<div><h3>空方</h3>
 <table><thead><tr><th>代碼</th><th>名稱</th><th>週期溢價</th><th>賣方OI(張)</th>
 <th>20日均量(張)</th><th>cover</th></tr></thead>
 <tbody>{short_cover_rows}</tbody></table></div>
-<div><h3>多方做多：折價 ≤{LONG_DISC_MAX*100:.1f}% × 買方cover ≥{LONG_COVER_MIN} × 前{LONG_TOP_K}檔{long_note}</h3>
+<div><h3>多方{long_note}</h3>
 <table><thead><tr><th>代碼</th><th>名稱</th><th>週期溢價</th><th>買方OI(張)</th>
 <th>20日均量(張)</th><th>cover</th></tr></thead>
 <tbody>{long_cover_rows}</tbody></table></div>
 </div>
 
-<h2>全部個股期貨標的（{len(factors)} 檔，點欄位標題排序）</h2>
+<h2>全部個股期貨標的（{len(factors)} 檔）</h2>
 <table id="t2"><thead><tr><th></th><th>代碼</th><th>名稱</th><th>週期溢價</th>
 <th>未平倉市值(百萬)</th><th>溢價排名</th><th>倉位排名</th><th>資料天數</th></tr></thead>
 <tbody>{all_rows}</tbody></table>
 
 <div class="note">
-⚠ = 溢價前{TOP_RANK}但特定法人未平倉不足（無拆倉賣壓，不打）<br>
-cover = 特定法人前十大方向性口數換算張數 ÷ 近{ADV_DAYS}日均量張數（days-to-cover，
-衡量結算日被迫拆倉量相對市場胃納）；空方取賣方口數、多方取買方口數。
-多方於全市場逆價差月（折價股 &gt;{FAT_DISCOUNT_POOL} 檔）停用。<br>
-賣壓分數 = Σ(週期溢價 × 特定法人OI市值)，預估結算日中午指數跳水（67 個結算日校準，
-2021-02~2026-08）。校準時點為 T-1：週期初 OI 尚未拆倉、分數與 cover 皆會偏高，
-越接近結算日越準。<br>
-溢價 = 週期內每日 53 個 5 分鐘格點的「期貨成交價/現貨成交價−1」日均，跨日平均，
-大小期以特定法人口數×乘數×收盤價加權。與內部版差異：成交價（非買賣報價雙邊）、無前日種子。<br>
-資料來源：FinMind（期貨逐筆、個股分K、期交所大額交易人）。每交易日 21:00 (台北) 自動更新。<br>
+資料來源：FinMind。<br>
 本頁為研究紀錄，不構成投資建議。
 </div>
 <script>
